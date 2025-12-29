@@ -23,8 +23,7 @@ function HeaderParser (cfg) {
   this.buffer = ''
   this.header = {}
   this.finished = false
-  this.ss = new StreamSearch(B_DCRLF)
-  this.ss.on('info', function (isMatch, data, start, end) {
+  this.ss = new StreamSearch(B_DCRLF, (data, start, end) => {
     if (data && !self.maxed) {
       if (self.nread + end - start >= self.maxHeaderSize) {
         end = self.maxHeaderSize - self.nread + start
@@ -34,7 +33,9 @@ function HeaderParser (cfg) {
 
       self.buffer += data.toString('binary', start, end)
     }
-    if (isMatch) { self._finish() }
+  }, () => {
+    self._finish()
+    return true
   })
 }
 inherits(HeaderParser, EventEmitter)
@@ -45,15 +46,14 @@ HeaderParser.prototype.push = function (data) {
 }
 
 HeaderParser.prototype.reset = function () {
+  this.ss.destroy()
   this.finished = false
   this.buffer = ''
   this.header = {}
-  this.ss.reset()
 }
 
 HeaderParser.prototype._finish = function () {
   if (this.buffer) { this._parseHeader() }
-  this.ss.matches = this.ss.maxMatches
   const header = this.header
   this.header = {}
   this.buffer = ''

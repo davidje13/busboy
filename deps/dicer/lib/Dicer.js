@@ -95,6 +95,13 @@ Dicer.prototype._write = function (data, encoding, cb) {
   if (this._pause) { this._cb = cb } else { cb() }
 }
 
+Dicer.prototype._final = function (cb) {
+  if (this._bparser) {
+    this._bparser.destroy()
+  }
+  cb()
+}
+
 Dicer.prototype.reset = function () {
   this._part = undefined
   this._bparser = undefined
@@ -103,10 +110,7 @@ Dicer.prototype.reset = function () {
 
 Dicer.prototype.setBoundary = function (boundary) {
   const self = this
-  this._bparser = new StreamSearch('\r\n--' + boundary)
-  this._bparser.on('info', function (isMatch, data, start, end) {
-    self._oninfo(isMatch, data, start, end)
-  })
+  this._bparser = new StreamSearch(Buffer.from('\r\n--' + boundary), (data, start, end) => self._oninfo(data, start, end), () => self._onboundary())
 }
 
 Dicer.prototype._ignore = function () {
@@ -120,10 +124,10 @@ Dicer.prototype._ignore = function () {
   }
 }
 
-Dicer.prototype._oninfo = function (isMatch, data, start, end) {
+Dicer.prototype._oninfo = function (data, start, end, isSafeData) {
   let buf; const self = this; let i = 0; let r; let shouldWriteMore = true
 
-  if (!this._part && this._justMatched && data) {
+  if (!this._part && this._justMatched) {
     while (this._dashes < 2 && (start + i) < end) {
       if (data[start + i] === DASH) {
         ++i
@@ -135,7 +139,9 @@ Dicer.prototype._oninfo = function (isMatch, data, start, end) {
       }
     }
     if (this._dashes === 2) {
-      if ((start + i) < end && this.listenerCount('trailer') !== 0) { this.emit('trailer', data.slice(start + i, end)) }
+      if ((start + i) < end && this.listenerCount('trailer') !== 0) {
+        this.emit('trailer', makeSafe(data.slice(start + i, end), isSafeData))
+      }
       this.reset()
       this._finished = true
       // no more parts will be added
@@ -162,41 +168,45 @@ Dicer.prototype._oninfo = function (isMatch, data, start, end) {
     }
     if (!this._isPreamble) { this._inHeader = true }
   }
-  if (data && start < end && !this._ignoreData) {
+  if (!this._ignoreData) {
     if (this._isPreamble || !this._inHeader) {
       if (buf) { shouldWriteMore = this._part.push(buf) }
-      shouldWriteMore = this._part.push(data.slice(start, end))
+      shouldWriteMore = this._part.push(makeSafe(data.slice(start, end), isSafeData))
       if (!shouldWriteMore) { this._pause = true }
     } else if (!this._isPreamble && this._inHeader) {
       if (buf) { this._hparser.push(buf) }
       r = this._hparser.push(data.slice(start, end))
-      if (!this._inHeader && r !== undefined && r < end) { this._oninfo(false, data, start + r, end) }
+      if (!this._inHeader && r !== undefined && start + r < end) { this._oninfo(data, start + r, end, isSafeData) }
     }
   }
-  if (isMatch) {
-    this._hparser.reset()
-    if (this._isPreamble) { this._isPreamble = false } else {
-      if (start !== end) {
-        ++this._parts
-        this._part.on('end', function () {
-          if (--self._parts === 0) {
-            if (self._finished) {
-              self._realFinish = true
-              self.emit('finish')
-              self._realFinish = false
-            } else {
-              self._unpause()
-            }
+}
+
+Dicer.prototype._onboundary = function () {
+  const self = this
+  this._hparser.reset()
+  if (this._isPreamble) { this._isPreamble = false } else {
+    if (this._part) {
+      ++this._parts
+      this._part.on('end', function () {
+        if (--self._parts === 0) {
+          if (self._finished) {
+            self._realFinish = true
+            self.emit('finish')
+            self._realFinish = false
+          } else {
+            self._unpause()
           }
-        })
-      }
+        }
+      })
     }
+  }
+  if (this._part) {
     this._part.push(null)
     this._part = undefined
-    this._ignoreData = false
-    this._justMatched = true
-    this._dashes = 0
   }
+  this._ignoreData = false
+  this._justMatched = true
+  this._dashes = 0
 }
 
 Dicer.prototype._unpause = function () {
@@ -208,6 +218,10 @@ Dicer.prototype._unpause = function () {
     this._cb = undefined
     cb()
   }
+}
+
+function makeSafe (buffer, isSafe) {
+  return isSafe ? buffer : Buffer.copyBytesFrom(buffer)
 }
 
 module.exports = Dicer

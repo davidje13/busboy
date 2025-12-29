@@ -27,204 +27,198 @@
  * by Hongli Lai at: https://github.com/FooBarWidget/boyer-moore-horspool
  */
 
-const { EventEmitter } = require('node:events')
-const { inherits } = require('node:util')
-
-function SBMH (needle) {
-  if (typeof needle === 'string') {
-    needle = Buffer.from(needle)
-  }
-
-  if (!Buffer.isBuffer(needle)) {
-    throw new TypeError('The needle has to be a String or a Buffer.')
-  }
-
-  const needleLength = needle.length
-  const needleLastCharIndex = needleLength - 1
-
-  if (needleLength === 0) {
-    throw new Error('The needle cannot be an empty String/Buffer.')
-  }
-
-  if (needleLength > 256) {
-    throw new Error('The needle cannot have a length bigger than 256.')
-  }
-
-  this.maxMatches = Infinity
-  this.matches = 0
-
-  this._occ = new Uint8Array(256)
-    .fill(needleLength) // Initialize occurrence table.
-  this._lookbehind_size = 0
-  this._needle = needle
-  this._bufpos = 0
-
-  this._lookbehind = Buffer.alloc(needleLastCharIndex)
-
-  // Populate occurrence table with analysis of the needle,
-  // ignoring last letter.
-  for (var i = 0; i < needleLastCharIndex; ++i) { // eslint-disable-line no-var
-    this._occ[needle[i]] = needleLastCharIndex - i
-  }
-}
-inherits(SBMH, EventEmitter)
-
-SBMH.prototype.reset = function () {
-  this._lookbehind_size = 0
-  this.matches = 0
-  this._bufpos = 0
-}
-
-SBMH.prototype.push = function (chunk, pos) {
-  if (!Buffer.isBuffer(chunk)) {
-    chunk = Buffer.from(chunk, 'binary')
-  }
-  const chlen = chunk.length
-  this._bufpos = pos || 0
-  let r
-  while (r !== chlen && this.matches < this.maxMatches) { r = this._sbmh_feed(chunk) }
-  return r
-}
-
-SBMH.prototype._sbmh_feed = function (data) {
-  const len = data.length
-  const needle = this._needle
-  const needleLength = needle.length
-  const needleLastCharIndex = needleLength - 1
-  const needleLastChar = needle[needleLastCharIndex]
-
-  // Positive: points to a position in `data`
-  //           pos == 3 points to data[3]
-  // Negative: points to a position in the lookbehind buffer
-  //           pos == -2 points to lookbehind[lookbehind_size - 2]
-  let pos = -this._lookbehind_size
-  let ch
-
-  if (pos < 0) {
-    // Lookbehind buffer is not empty. Perform Boyer-Moore-Horspool
-    // search with character lookup code that considers both the
-    // lookbehind buffer and the current round's haystack data.
-    //
-    // Loop until
-    //   there is a match.
-    // or until
-    //   we've moved past the position that requires the
-    //   lookbehind buffer. In this case we switch to the
-    //   optimized loop.
-    // or until
-    //   the character to look at lies outside the haystack.
-    while (pos < 0 && pos <= len - needleLength) {
-      ch = data[pos + needleLastCharIndex]
-
-      if (
-        ch === needleLastChar &&
-        this._sbmh_memcmp(data, pos, needleLastCharIndex)
-      ) {
-        this._lookbehind_size = 0
-        ++this.matches
-        this.emit('info', true)
-        return (this._bufpos = pos + needleLength)
-      }
-
-      pos += this._occ[ch]
+class StreamSearch {
+  constructor (needle, contentCallback, needleCallback) {
+    if (!Buffer.isBuffer(needle)) {
+      throw new TypeError('The needle has to be a Buffer.')
     }
 
-    // No match.
+    const needleLength = needle.byteLength
 
-    while (pos < 0 && !this._sbmh_memcmp(data, pos, len - pos)) {
-      // There's too few data for Boyer-Moore-Horspool to run,
-      // so let's use a different algorithm to skip as much as
-      // we can.
-      // Forward pos until
-      //   the trailing part of lookbehind + data
-      //   looks like the beginning of the needle
+    if (needleLength === 0) {
+      throw new Error('The needle cannot be an empty Buffer.')
+    }
+
+    if (needleLength > 256) {
+      throw new Error('The needle cannot have a length bigger than 256.')
+    }
+
+    this._needle = needle
+    this._callback = contentCallback
+    this._needle_callback = needleCallback
+    this._lookbehind = null
+    this._lookbehind_size = 0
+    this._occ = null
+  }
+
+  push (chunk) {
+    if (!Buffer.isBuffer(chunk)) {
+      chunk = Buffer.from(chunk, 'binary')
+    }
+
+    let begin = 0
+    const len = chunk.byteLength
+    const needle = this._needle
+    const needleLastCharIndex = needle.byteLength - 1
+    const end = len - needleLastCharIndex
+
+    // Positive: points to a position in `chunk`
+    //           pos == 3 points to chunk[3]
+    // Negative: points to a position in the lookbehind buffer
+    //           pos == -2 points to lookbehind[lookbehindSize - 2]
+    let pos = -this._lookbehind_size
+
+    if (this._lookbehind_size) {
+      // Lookbehind buffer is not empty. Perform Boyer-Moore-Horspool
+      // search with character lookup code that considers both the
+      // lookbehind buffer and the current round's haystack chunk.
+
+      // these properties are guaranteed to be set if lookbehindSize > 0
+      const occ = this._occ
+      const lookbehind = this._lookbehind
+
+      const lastNeedleChar = needle[needleLastCharIndex]
+      if (pos < end) {
+        // we already know the lookbehind buffer is a valid needle prefix, so
+        // until we advance pos, we only need to check if chunk contains the
+        // rest of the needle.
+        const ch = chunk[pos + needleLastCharIndex]
+        if (
+          ch === lastNeedleChar &&
+          !chunk.compare(needle, -pos, needleLastCharIndex, 0, pos + needleLastCharIndex)
+        ) {
+          this._lookbehind_size = 0
+          begin = pos += needleLastCharIndex + 1
+          if (this._needle_callback()) {
+            return pos
+          }
+        } else {
+          pos += occ[ch]
+        }
+      }
+
+      // Loop until
+      //   there is a match.
       // or until
-      //   pos == 0
-      ++pos
-    }
-
-    if (pos >= 0) {
-      // Discard lookbehind buffer.
-      this.emit('info', false, this._lookbehind, 0, this._lookbehind_size)
-      this._lookbehind_size = 0
-    } else {
-      // Cut off part of the lookbehind buffer that has
-      // been processed and append the entire haystack
-      // into it.
-      const bytesToCutOff = this._lookbehind_size + pos
-      if (bytesToCutOff > 0) {
-        // The cut off data is guaranteed not to contain the needle.
-        this.emit('info', false, this._lookbehind, 0, bytesToCutOff)
+      //   we've moved past the position that requires the
+      //   lookbehind buffer. In this case we switch to the
+      //   optimized loop.
+      // or until
+      //   the character to look at lies outside the haystack.
+      const stop = end < 0 ? end : 0
+      while (pos < stop) {
+        const ch = chunk[pos + needleLastCharIndex]
+        if (
+          ch === lastNeedleChar &&
+          !lookbehind.compare(needle, 0, -pos, this._lookbehind_size + pos, this._lookbehind_size) &&
+          !chunk.compare(needle, -pos, needleLastCharIndex, 0, pos + needleLastCharIndex)
+        ) {
+          this._callback(lookbehind, 0, this._lookbehind_size + pos, false)
+          this._lookbehind_size = 0
+          begin = pos += needleLastCharIndex + 1
+          if (this._needle_callback()) {
+            return pos
+          }
+          break
+        }
+        pos += occ[ch]
       }
 
-      this._lookbehind_size -= bytesToCutOff
-      this._lookbehind.copy(this._lookbehind, 0, bytesToCutOff, this._lookbehind_size)
+      // Drop as much of the lookbehind buffer as we can
+      const lbSize = this._lookbehind_size
+      if (lbSize > 0) {
+        const firstNeedleChar = needle[0]
+        while (pos < 0) {
+          const found = lookbehind.subarray(0, lbSize).indexOf(firstNeedleChar, lbSize + pos)
+          if (found === -1) {
+            pos = 0
+            break
+          }
+          const lbStart = lbSize - found
+          if (
+            !lookbehind.compare(needle, 1, lbStart, found + 1, lbSize) &&
+            !chunk.compare(needle, lbStart, lbStart + len)
+          ) {
+            // Remove prefix from lookbehind buffer that can no-longer be part of the needle
+            if (found) {
+              this._callback(lookbehind, 0, found, false)
+              lookbehind.copy(lookbehind, 0, found, lbStart)
+            }
 
-      data.copy(this._lookbehind, this._lookbehind_size)
-      this._lookbehind_size += len
+            // Append all of the current chunk
+            lookbehind.set(chunk, lbStart)
+            this._lookbehind_size += len - found
+            return len
+          }
+          pos = found + 1 - lbSize
+        }
 
-      this._bufpos = len
-      return len
+        this._callback(lookbehind, 0, lbSize, false)
+        this._lookbehind_size = 0
+      }
+    }
+
+    // Lookbehind buffer is now empty. Native Buffer.indexOf performs
+    // efficient searching using various methods (including BMH)
+    // https://github.com/nodejs/nbytes/blob/dac045c3a39f2a4ba87337d9642b6ffa66e99d4b/include/nbytes.h#L320
+    // So use that to cover the bulk of the available data:
+    while (pos < end) {
+      const found = chunk.indexOf(needle, pos)
+      if (found !== -1) {
+        if (found > begin) {
+          this._callback(chunk, begin, found, true)
+        }
+        begin = pos = found + needleLastCharIndex + 1
+        if (this._needle_callback() || pos === len) {
+          return pos
+        }
+      } else {
+        pos = end
+      }
+    }
+
+    // There was no match. If there's trailing haystack data that we cannot
+    // match yet (because the trailing data is less than the needle size) then
+    // store it in the lookbehind buffer for the next chunk.
+    const firstNeedleChar = needle[0]
+    while (pos < len) {
+      const found = chunk.indexOf(firstNeedleChar, pos)
+      if (found === -1) {
+        this._callback(chunk, begin, len, true)
+        return len
+      }
+      if (!chunk.compare(needle, 1, len - found, found + 1)) {
+        if (!this._lookbehind) {
+          // Allocate lookbehind buffer and BMH lookup table on demand
+          this._lookbehind = Buffer.allocUnsafe(needleLastCharIndex)
+          // Populate occurrence table with analysis of the needle, ignoring the last letter.
+          this._occ = new Uint8Array(256).fill(needleLastCharIndex + 1)
+          for (let i = 0; i < needleLastCharIndex; i++) {
+            this._occ[needle[i]] = needleLastCharIndex - i
+          }
+        }
+        chunk.copy(this._lookbehind, 0, found)
+        this._lookbehind_size = len - found
+        if (found > begin) {
+          this._callback(chunk, begin, found, true)
+        }
+        return len
+      }
+      pos = found + 1
+    }
+
+    if (len > begin) {
+      this._callback(chunk, begin, len, true)
     }
   }
 
-  // Lookbehind buffer is now empty. We only need to check if the
-  // needle is in the haystack.
-  pos = data.indexOf(needle, pos + this._bufpos)
-
-  if (pos !== -1) {
-    ++this.matches
-    if (pos === 0) { this.emit('info', true) } else { this.emit('info', true, data, this._bufpos, pos) }
-    return (this._bufpos = pos + needleLength)
+  destroy () {
+    const lbSize = this._lookbehind_size
+    if (lbSize && this._lookbehind) {
+      this._callback(this._lookbehind, 0, lbSize, false)
+    }
+    this._lookbehind_size = 0
   }
-
-  pos = len - needleLastCharIndex
-  if (pos < 0) {
-    pos = 0
-  }
-
-  // There was no match. If there's trailing haystack data that we cannot
-  // match yet using the Boyer-Moore-Horspool algorithm (because the trailing
-  // data is less than the needle size) then match using a modified
-  // algorithm that starts matching from the beginning instead of the end.
-  // Whatever trailing data is left after running this algorithm is added to
-  // the lookbehind buffer.
-  while (
-    pos !== len &&
-    (
-      data[pos] !== needle[0] ||
-      Buffer.compare(
-        data.subarray(pos + 1, len),
-        needle.subarray(1, len - pos)
-      ) !== 0
-    )
-  ) {
-    ++pos
-  }
-
-  if (pos !== len) {
-    data.copy(this._lookbehind, 0, pos, len)
-    this._lookbehind_size = len - pos
-  }
-
-  // Everything until pos is guaranteed not to contain needle data.
-  if (pos !== 0) { this.emit('info', false, data, this._bufpos, pos) }
-
-  this._bufpos = len
-  return len
 }
 
-SBMH.prototype._sbmh_lookup_char = function (data, pos) {
-  return pos < 0
-    ? this._lookbehind[this._lookbehind_size + pos]
-    : data[pos]
-}
-
-SBMH.prototype._sbmh_memcmp = function (data, pos, len) {
-  for (var i = 0; i < len; ++i) { // eslint-disable-line no-var
-    if (this._sbmh_lookup_char(data, pos + i) !== this._needle[i]) { return false }
-  }
-  return true
-}
-
-module.exports = SBMH
+module.exports = StreamSearch
